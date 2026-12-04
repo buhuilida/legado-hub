@@ -425,6 +425,7 @@ def _list_shared_library_book_chapters(
     page: int = 1,
     pageSize: int = 50,
     status: str = "all",
+    source: str = "all",
     keyword: str = "",
 ) -> dict:
     from app.services.library_books import library_books_service
@@ -444,6 +445,7 @@ def _list_shared_library_book_chapters(
         chapter_entries = []
 
     normalized_status = str(status or "all").strip().lower()
+    normalized_source = str(source or "all").strip().lower()
     normalized_keyword = str(keyword or "").strip().lower()
     db_rows: dict[int, dict[str, Any]] = {}
     try:
@@ -516,6 +518,12 @@ def _list_shared_library_book_chapters(
         if preview_only and chapter_status == "supplemented":
             chapter_status = "fetched"
         if normalized_status != "all" and chapter_status != normalized_status:
+            continue
+        # 来源筛选与状态筛选是正交的两层：有 TXT 版本即算 TXT 来源，其余算网络来源。
+        is_txt_source = bool(txt_record) or str(entry.get("sourceId") or "") == "uploaded_txt"
+        if normalized_source == "txt" and not is_txt_source:
+            continue
+        if normalized_source == "network" and is_txt_source:
             continue
         source_word_count = source_word_count or int(trace.get("sourceWordCount", 0) or 0)
         processed_at = processed_at or str(trace.get("processedAt", "") or "")
@@ -2943,6 +2951,7 @@ def list_library_book_chapters_admin(
     page: int = 1,
     pageSize: int = 50,
     status: str = "all",
+    source: str = "all",
     keyword: str = "",
 ):
     auth_service.require_admin(request)
@@ -2951,6 +2960,7 @@ def list_library_book_chapters_admin(
         page=page,
         pageSize=pageSize,
         status=status,
+        source=source,
         keyword=keyword,
     )
     payload["mode"] = "shared"

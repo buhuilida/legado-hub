@@ -126,6 +126,7 @@ export function LibraryBookDetailPage() {
 
   const [chapterKeyword, setChapterKeyword] = useState("")
   const [chapterStatusFilter, setChapterStatusFilter] = useState("all")
+  const [chapterSourceFilter, setChapterSourceFilter] = useState("all")
   const [chapterPage, setChapterPage] = useState(1)
   const [readingChapter, setReadingChapter] = useState<LibraryChapterListItem | null>(null)
   const [previewMode, setPreviewMode] = useState(false)
@@ -147,10 +148,11 @@ export function LibraryBookDetailPage() {
     refetchOnWindowFocus: "always",
   })
   const { data: chaptersData, isFetching: chaptersFetching, error: chaptersError, refetch: refetchChapters } = useQuery({
-    queryKey: ["library", "book", bookId, "chapters", { status: chapterStatusFilter, keyword: chapterKeyword, page: chapterPage }],
+    queryKey: ["library", "book", bookId, "chapters", { status: chapterStatusFilter, source: chapterSourceFilter, keyword: chapterKeyword, page: chapterPage }],
     queryFn: () => {
       const params: Record<string, string> = { page: String(chapterPage), pageSize: "200" }
       if (chapterStatusFilter !== "all") params.status = chapterStatusFilter
+      if (chapterSourceFilter !== "all") params.source = chapterSourceFilter
       if (chapterKeyword) params.keyword = chapterKeyword
       return isAdmin ? api.libraryBookChapters(bookId!, params) : api.subscribe.chapters(bookId!, params)
     },
@@ -619,6 +621,14 @@ export function LibraryBookDetailPage() {
                   <SelectItem value="suspect">存疑</SelectItem>
                   <SelectItem value="failed">失败</SelectItem>
                   <SelectItem value="pending">待处理</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select value={chapterSourceFilter} onValueChange={(value) => { setChapterSourceFilter(value); setChapterPage(1) }}>
+                <SelectTrigger className="h-9 w-24 text-sm" aria-label="按来源筛选"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部来源</SelectItem>
+                  <SelectItem value="network">网络来源</SelectItem>
+                  <SelectItem value="txt">TXT 来源</SelectItem>
                 </SelectContent>
               </Select>
             </div>
