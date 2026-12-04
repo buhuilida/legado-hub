@@ -21,6 +21,7 @@ from app.services.aggregate_settings import WORD_COUNT_TOLERANCE_LOWER, WORD_COU
 from app.services.aggregate_reviews import align_hot_paragraph_reviews, normalize_hot_paragraph_reviews, summarize_reviews
 from app.services.audit import AuditService
 from app.services.shared_book_lock import SharedBookLockService
+from app.services.shared_book_runtime import SharedBookProcessLogger
 from app.services.shared_book_storage import SharedBookStorage
 from app.services.txt_book_parser import MAX_FILE_BYTES, parse_txt, match_toc, toc_revision
 
@@ -39,6 +40,57 @@ class TxtImportService:
         self.root = Path(root or config.txt_import_dir(self.db_path))
         self.storage = storage or SharedBookStorage(root=self.db_path.parent / "library")
         self.locks = locks or SharedBookLockService(storage=self.storage)
+        self.process_logger = SharedBookProcessLogger(storage=self.storage)
+
+    def _log_process(self, book, event, *, chapter_index=None, payload=None,
+                     error_code=None, error_message=None):
+        """把 TXT 导入过程写进共享书的 process.jsonl（前端日志页可见）。
+
+        日志失败绝不影响导入本身，因此整体包在 try 里。
+        """
+        try:
+            name = str((book or {}).get('name') or '').strip()
+            if not name:
+                return
+            self.process_logger.append(
+                book_name=name,
+                author=str((book or {}).get('author') or '').strip(),
+                event=event,
+                book_id=str((book or {}).get('aggregate_book_id') or ''),
+                chapter_index=chapter_index,
+                stage='txt_import',
+                error_code=error_code,
+                error_message=error_message,
+                payload=payload or {},
+            )
+        except Exception:
+            logger.debug('Failed to append TXT import process log', exc_info=True)
+
+    def _log_skip(self, book, row, *, code, text, match_count, best=None):
+        """跳过章节的详细归因：日志写全，DB 的 detail_json 保持精简。"""
+        payload = {
+            'step': '章节未应用',
+            'reasonCode': code,
+            'reasonText': text,
+            'txtMatches': match_count,
+            'officialWordCount': int(row.get('source_word_count') or 0),
+        }
+        if best:
+            expected = int(best['expected'] or 0)
+            payload['txtChars'] = best['actual']
+            payload['wordRatio'] = round(best['actual'] / expected, 3) if expected else None
+            payload['wordRange'] = [WORD_COUNT_TOLERANCE_LOWER, WORD_COUNT_TOLERANCE_UPPER]
+            payload['txtTitle'] = str(best['candidate'].title or '')[:80]
+            payload['alignment'] = {
+                'passed': bool(best['alignment'].get('alignmentPassed')),
+                'reason': str(best['alignment'].get('alignmentReason') or ''),
+                'titleSimilarity': best['alignment'].get('titleSimilarity'),
+                'previewSimilarity': best['alignment'].get('previewSimilarity'),
+                'headPreviewSimilarity': best['alignment'].get('headPreviewSimilarity'),
+            }
+        self._log_process(book, 'txt_import.chapter_skipped',
+                          chapter_index=row.get('chapter_index'),
+                          payload=payload, error_code=code, error_message=text)
 
     @contextmanager
     def conn(self):
@@ -459,6 +511,12 @@ class TxtImportService:
         chapters, codec = await asyncio.to_thread(parse_txt,raw,job['encoding'])
         del raw
         self.update(job_id,encoding=codec,status='matching',report_json=json.dumps({'txtChapters':len(chapters),'officialChapters':len(rows)}))
+        self._log_process(book, 'txt_import.start', payload={
+            'step': '开始匹配整本 TXT',
+            'txtChapters': len(chapters),
+            'officialChapters': len(rows),
+            'encoding': codec,
+        })
         matches = await asyncio.to_thread(match_toc,chapters,rows)
         # Analyse the entire book first; each proposed chapter needs an official preview.
         proposals = []
@@ -476,18 +534,49 @@ class TxtImportService:
             official, snapshot_hash = self.snapshot(row,book['primary_source_id'])
             candidates = matches[row['chapter_id']]
             if not official:
-                self.record_chapter(job_id,row,'skipped','缺少有效官方正文 / 预览')
+                self.record_chapter(job_id,row,'skipped','缺少官方正文或预览，无法校验')
+                self._log_skip(book,row,code='no_official_snapshot',
+                               text='官方快照缺失，或快照的章节 ID 与当前目录不一致',
+                               match_count=len(candidates))
+                continue
+            if not candidates:
+                self.record_chapter(job_id,row,'skipped','TXT 里没有匹配到这一章（标题差异过大）')
+                self._log_skip(book,row,code='no_txt_candidate',
+                               text='TXT 目录里没有标题能对上的章节：精确匹配失败，相邻 ±8 章内标题相似度也低于 0.8',
+                               match_count=0)
                 continue
             accepted = []
+            scored = []
             for candidate in candidates:
                 alignment = await asyncio.to_thread(align_candidate_chapter, official_preview=official,candidate_title=candidate.title,candidate_content=candidate.content,expected_title=row['title'])
                 expected = int(row['source_word_count'] or 0)
                 actual = len(candidate.content.replace('\n', '').replace(' ', '').replace('\r', ''))
                 word_ok = not expected or WORD_COUNT_TOLERANCE_LOWER <= actual/expected <= WORD_COUNT_TOLERANCE_UPPER
+                scored.append({'candidate':candidate,'alignment':alignment,'expected':expected,'actual':actual,'wordOk':word_ok})
                 if alignment['alignmentPassed'] and word_ok:
                     accepted.append((candidate,alignment))
             if len(accepted) != 1:
-                self.record_chapter(job_id,row,'skipped','缺章、预览对齐失败、字数异常或存在多个候选')
+                best = max(scored,key=lambda d:(d['alignment'].get('headPreviewSimilarity') or 0,
+                                                d['alignment'].get('previewSimilarity') or 0))
+                if len(accepted) > 1:
+                    code = 'multiple_candidates'
+                    text = 'TXT 里有 %d 个章节都能匹配上，无法确定用哪一个' % len(accepted)
+                elif not best['alignment'].get('alignmentPassed'):
+                    code = 'alignment_failed'
+                    text = '正文与官方对不上：开头相似度 %.0f%%，正文窗口 %.0f%%，标题 %.0f%%' % (
+                        (best['alignment'].get('headPreviewSimilarity') or 0) * 100,
+                        (best['alignment'].get('previewSimilarity') or 0) * 100,
+                        (best['alignment'].get('titleSimilarity') or 0) * 100)
+                elif best['expected'] and not best['wordOk']:
+                    code = 'word_count_mismatch'
+                    text = '对齐通过但字数差太多：TXT %d 字 / 官方 %d 字 = %.2f，要求 %.1f~%.1f' % (
+                        best['actual'], best['expected'], best['actual']/best['expected'],
+                        WORD_COUNT_TOLERANCE_LOWER, WORD_COUNT_TOLERANCE_UPPER)
+                else:
+                    code = 'unclassified'
+                    text = '未通过校验（%s）' % (best['alignment'].get('alignmentReason') or '未知')
+                self.record_chapter(job_id,row,'skipped',text)
+                self._log_skip(book,row,code=code,text=text,match_count=len(candidates),best=best)
                 continue
             candidate,alignment = accepted[0]
             alignment['txtOrdinal'] = candidate.ordinal
@@ -535,6 +624,7 @@ class TxtImportService:
                     if str(exc) not in {'官方快照已变化，请重新匹配', '章节已经被其他任务修改，请重试'}:
                         raise
                     self.record_chapter(job_id,row,'skipped',str(exc),detail=alignment)
+                    self._log_skip(book,row,code='publish_conflict',text=str(exc),match_count=1)
             finally:
                 lease.release()
             await asyncio.sleep(0)
@@ -549,7 +639,20 @@ class TxtImportService:
         txt_total = txt_total or old.get('txtChapters',0)
         total = total or old.get('officialChapters',0)
         report = dict(txtChapters=txt_total,officialChapters=total,appliedChapters=applied,skippedChapters=sum(r[0]=='skipped' for r in results),hotAnchors=sum(json.loads(r[1]).get('hotAnchors',0) for r in results),matchedAnchors=sum(json.loads(r[1]).get('matchedAnchors',0) for r in results))
-        self.update(job_id,status='completed' if applied==total and total else 'partial' if applied else 'failed',report_json=json.dumps(report))
+        status = 'completed' if applied==total and total else 'partial' if applied else 'failed'
+        self.update(job_id,status=status,report_json=json.dumps(report))
+        with self.conn() as conn:
+            book = conn.execute('SELECT b.* FROM txt_import_jobs j JOIN aggregate_book_tasks b ON b.aggregate_book_id=j.aggregate_book_id WHERE j.job_id=?',(job_id,)).fetchone()
+        self._log_process(dict(book) if book else {}, 'txt_import.complete', payload={
+            'step': 'TXT 导入结束',
+            'status': status,
+            'txtChapters': report['txtChapters'],
+            'officialChapters': report['officialChapters'],
+            'appliedChapters': report['appliedChapters'],
+            'skippedChapters': report['skippedChapters'],
+            'hotAnchors': report['hotAnchors'],
+            'matchedAnchors': report['matchedAnchors'],
+        })
 
     async def run_once(self, catalog=None):
         with self.conn() as conn:
