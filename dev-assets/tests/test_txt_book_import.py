@@ -127,6 +127,9 @@ async def test_no_official_preview_still_applies_uploaded_txt(env):
     job=env.svc.job(BOOK,job_id,env.users[0])
     assert job['status']=='completed' and job['report']['appliedChapters']==3
     assert not env.reader.list_shared_chapters(BOOK)['items'][1]['previewOnly']
+    # 热评带引用原文时不需要官方快照：第 2 章没有快照，仍然要能定位到段评。
+    chapter_two = next(c for c in job['chapters'] if c['chapterIndex']==2)
+    assert chapter_two['detail']['matchedAnchors'] > 0
 
 @pytest.mark.asyncio
 async def test_unmatched_txt_titles_preserve_baseline(env):

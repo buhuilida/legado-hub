@@ -176,16 +176,22 @@ def align_hot_paragraph_reviews(
     official_content: str,
     aggregate_content: str,
 ) -> list[dict[str, Any]]:
-    """Fuzzily align official hot paragraphs to published aggregate text."""
+    """Fuzzily align official hot paragraphs to published aggregate text.
+
+    ``official_content`` is only needed as a fallback when a hot review carries no
+    quoted paragraph text: reviews that ship ``paragraphText`` are located
+    directly inside ``aggregate_content``. So an official snapshot is optional —
+    TXT-first publishing can still attach hot reviews without one.
+    """
     official_paragraphs = split_review_paragraphs(official_content)
     aggregate_paragraphs = split_review_paragraphs(aggregate_content)
-    if not official_paragraphs or not aggregate_paragraphs:
+    if not aggregate_paragraphs:
         return [
             {
                 **item,
                 "matchedText": "",
                 "matchConfidence": 0.0,
-                "matchStatus": "source_text_unavailable" if not official_paragraphs else "aggregate_text_unavailable",
+                "matchStatus": "aggregate_text_unavailable",
             }
             for item in hot_reviews
             if isinstance(item, dict)
