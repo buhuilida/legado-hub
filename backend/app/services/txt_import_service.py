@@ -16,7 +16,7 @@ from pathlib import Path
 
 from app import config
 from app.core.app_config import AppConfig
-from app.services.aggregate_alignment import align_candidate_chapter
+from app.services.aggregate_alignment import chapter_title_similarity
 from app.services.aggregate_settings import WORD_COUNT_TOLERANCE_LOWER, WORD_COUNT_TOLERANCE_UPPER
 from app.services.aggregate_reviews import align_hot_paragraph_reviews, normalize_hot_paragraph_reviews, summarize_reviews
 from app.services.audit import AuditService
@@ -424,9 +424,12 @@ class TxtImportService:
         if not lease.renew():
             raise TxtImportError('书籍写租约已失效')
         lease.assert_writable()
-        _, current_hash = self.snapshot(row, book['primary_source_id'])
-        if not current_hash or current_hash != snapshot_hash:
-            raise TxtImportError('官方快照已变化，请重新匹配')
+        # TXT 优先：官方快照只用于段评对齐，不再作为发布前置条件。只有在本章
+        # 分析时确实读到过快照，才校验它在发布前没被替换。
+        if snapshot_hash:
+            _, current_hash = self.snapshot(row, book['primary_source_id'])
+            if current_hash != snapshot_hash:
+                raise TxtImportError('官方快照已变化，请重新匹配')
         version = uuid.uuid4().hex
         trace = dict(chapterStatus='supplemented', status='fallback', previewOnly=False,
             contentRevision=version, txtImport={'jobId':job['job_id']}, sourceWordCount=row['source_word_count'],
@@ -533,52 +536,34 @@ class TxtImportService:
                 continue
             official, snapshot_hash = self.snapshot(row,book['primary_source_id'])
             candidates = matches[row['chapter_id']]
-            if not official:
-                self.record_chapter(job_id,row,'skipped','缺少官方正文或预览，无法校验')
-                self._log_skip(book,row,code='no_official_snapshot',
-                               text='官方快照缺失，或快照的章节 ID 与当前目录不一致',
-                               match_count=len(candidates))
-                continue
             if not candidates:
                 self.record_chapter(job_id,row,'skipped','TXT 里没有匹配到这一章（标题差异过大）')
                 self._log_skip(book,row,code='no_txt_candidate',
                                text='TXT 目录里没有标题能对上的章节：精确匹配失败，相邻 ±8 章内标题相似度也低于 0.8',
                                match_count=0)
                 continue
-            accepted = []
-            scored = []
-            for candidate in candidates:
-                alignment = await asyncio.to_thread(align_candidate_chapter, official_preview=official,candidate_title=candidate.title,candidate_content=candidate.content,expected_title=row['title'])
-                expected = int(row['source_word_count'] or 0)
-                actual = len(candidate.content.replace('\n', '').replace(' ', '').replace('\r', ''))
-                word_ok = not expected or WORD_COUNT_TOLERANCE_LOWER <= actual/expected <= WORD_COUNT_TOLERANCE_UPPER
-                scored.append({'candidate':candidate,'alignment':alignment,'expected':expected,'actual':actual,'wordOk':word_ok})
-                if alignment['alignmentPassed'] and word_ok:
-                    accepted.append((candidate,alignment))
-            if len(accepted) != 1:
-                best = max(scored,key=lambda d:(d['alignment'].get('headPreviewSimilarity') or 0,
-                                                d['alignment'].get('previewSimilarity') or 0))
-                if len(accepted) > 1:
-                    code = 'multiple_candidates'
-                    text = 'TXT 里有 %d 个章节都能匹配上，无法确定用哪一个' % len(accepted)
-                elif not best['alignment'].get('alignmentPassed'):
-                    code = 'alignment_failed'
-                    text = '正文与官方对不上：开头相似度 %.0f%%，正文窗口 %.0f%%，标题 %.0f%%' % (
-                        (best['alignment'].get('headPreviewSimilarity') or 0) * 100,
-                        (best['alignment'].get('previewSimilarity') or 0) * 100,
-                        (best['alignment'].get('titleSimilarity') or 0) * 100)
-                elif best['expected'] and not best['wordOk']:
-                    code = 'word_count_mismatch'
-                    text = '对齐通过但字数差太多：TXT %d 字 / 官方 %d 字 = %.2f，要求 %.1f~%.1f' % (
-                        best['actual'], best['expected'], best['actual']/best['expected'],
-                        WORD_COUNT_TOLERANCE_LOWER, WORD_COUNT_TOLERANCE_UPPER)
-                else:
-                    code = 'unclassified'
-                    text = '未通过校验（%s）' % (best['alignment'].get('alignmentReason') or '未知')
-                self.record_chapter(job_id,row,'skipped',text)
-                self._log_skip(book,row,code=code,text=text,match_count=len(candidates),best=best)
-                continue
-            candidate,alignment = accepted[0]
+            # TXT 优先：只要章节名能粗匹配就采用上传的正文，不再要求官方预览
+            # 对齐、也不做字数校验。官方快照只有在存在时才用于段评对齐。
+            candidate = max(candidates, key=lambda item: chapter_title_similarity(row['title'], item.title))
+            title_similarity = round(chapter_title_similarity(row['title'], candidate.title), 4)
+            alignment = {
+                'alignmentPassed': True,
+                'alignmentReason': 'txt_priority_title_match',
+                'titleSimilarity': title_similarity,
+                'previewSimilarity': 0.0,
+                'headPreviewSimilarity': 0.0,
+                'txtOrdinal': candidate.ordinal,
+                'officialSnapshot': bool(official),
+            }
+            self._log_process(book, 'txt_import.chapter_matched',
+                              chapter_index=row['chapter_index'],
+                              payload={
+                                  'step': 'TXT 优先采用',
+                                  'txtTitle': str(candidate.title or '')[:80],
+                                  'titleSimilarity': title_similarity,
+                                  'txtChars': len(candidate.content),
+                                  'hasOfficialSnapshot': bool(official),
+                              })
             alignment['txtOrdinal'] = candidate.ordinal
             self.record_chapter(job_id,row,'matched',detail=alignment)
             proposals.append((row,candidate,alignment,snapshot_hash,official))
@@ -588,11 +573,11 @@ class TxtImportService:
             raise TxtImportError('TXT 章节顺序冲突或同一章节被重复匹配')
         if not proposals and not applied_count:
             self.finish(job_id,len(chapters),len(rows))
-            self.update(job_id,status='failed',error='没有章节通过官方正文 / 预览校验')
+            self.update(job_id,status='failed',error='没有章节的标题能和官方目录对上，请确认上传的是这本书的 TXT')
             return
         positions = {r['chapter_index']: i for i,r in enumerate(rows)}
         if len(rows) >= 10 and (len(ordered) < 3 or len({min(2, positions[o[0]]*3//len(rows)) for o in ordered}) < 3):
-            raise TxtImportError('全书前、中、后部未能分别通过官方预览校验，请检查是否为完整且对应版本的 TXT')
+            raise TxtImportError('全书前、中、后部都没有能对上的章节，请检查是否为完整且对应版本的 TXT')
         self.update(job_id,status='publishing')
         for row,candidate,alignment,snapshot_hash,official in proposals:
             self.check_job(job_id)

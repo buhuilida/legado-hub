@@ -120,17 +120,18 @@ async def test_shared_publish_hot_reviews_and_rollback(env,monkeypatch,book_stat
     assert env.reader.read_shared_chapter(read_id,published_only=False)['content']=='旧正文预览'
 
 @pytest.mark.asyncio
-async def test_no_official_preview_cannot_be_replaced_by_hot_quote(env):
+async def test_no_official_preview_still_applies_uploaded_txt(env):
+    # TXT 优先：官方没有预览也照常发布上传的正文，只是该章没有可定位的热评。
     with env.svc.conn() as conn: conn.execute("UPDATE aggregate_source_snapshots SET clean_content='' WHERE chapter_index=2")
     job_id=enqueue(env); await env.svc.run_once(env.catalog)
     job=env.svc.job(BOOK,job_id,env.users[0])
-    assert job['status']=='partial' and job['report']['appliedChapters']==2
-    assert len(env.catalog.calls)==2 and any('官方正文' in c['reason'] for c in job['chapters'])
-    assert env.reader.list_shared_chapters(BOOK)['items'][1]['previewOnly']
+    assert job['status']=='completed' and job['report']['appliedChapters']==3
+    assert not env.reader.list_shared_chapters(BOOK)['items'][1]['previewOnly']
 
 @pytest.mark.asyncio
-async def test_wrong_txt_preserves_baseline(env):
-    job_id=enqueue(env,'第一章 归来\n'+('完全不同的内容。'*40)); await env.svc.run_once(env.catalog)
+async def test_unmatched_txt_titles_preserve_baseline(env):
+    # TXT 优先仍然要求章节名能对上；完全对不上的 TXT 不允许覆盖基线。
+    job_id=enqueue(env,'第900章 不存在的章节\n'+('完全不同的内容。'*40)); await env.svc.run_once(env.catalog)
     assert env.svc.job(BOOK,job_id,env.users[0])['status']=='failed'
     assert not env.catalog.calls and all(c['previewOnly'] for c in env.reader.list_shared_chapters(BOOK)['items'])
 
