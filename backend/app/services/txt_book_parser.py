@@ -22,6 +22,10 @@ _HEADING_HINTS = ("后日谈", "番外", "尾声", "序章", "楔子", "序言",
 # line must be before it is treated as that official chapter's heading.
 _OFFICIAL_MATCH_MIN = 0.8
 _OFFICIAL_MATCH_WINDOW = 12
+# Announcement-style chapters are short and exact-matchable; accept them only when
+# they sit within this distance of the current official TOC position.
+_SHORT_TITLE_MAX = 20
+_SHORT_TITLE_WINDOW = 30
 # Release-note suffixes the official TOC keeps but most TXT dumps drop:
 # 「第2章 重回冬日（求月票）」 vs 「第2章 重回冬日」 normalise to the same key.
 _PROMO_PAREN = re.compile(
@@ -101,12 +105,23 @@ def _locate_headings(lines: list[str], official_titles: list[str] | None) -> lis
     """Return ``(line_index, title, volume)``; volume rows carry an empty title."""
     offic = [str(t).strip() for t in (official_titles or []) if str(t or "").strip()]
     use_official = bool(offic)
+    # Announcement-only chapters (「求月票！！！」「新年快乐」) have no `第 N 章` and no
+    # special marker, so they need an exact title match to be recognised at all.
+    short_titles = {title: i for i, title in enumerate(offic) if len(title) <= _SHORT_TITLE_MAX}
     bounds: list[tuple[int, str, str]] = []
     pointer = 0
     for index, raw_line in enumerate(lines):
         line = raw_line.strip().lstrip("\ufeff")
         if not line or len(line) > 120:
             continue
+        if use_official and line in short_titles:
+            hit = short_titles[line]
+            # Guard against a stray 「新年快乐」 in body text: only accept it near
+            # the current position in the official TOC.
+            if abs(hit - pointer) <= _SHORT_TITLE_WINDOW:
+                bounds.append((index, offic[hit], ""))
+                pointer = max(pointer, hit + 1)
+                continue
         if _VOLUME.fullmatch(line):
             bounds.append((index, "", line))
             continue
