@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from functools import lru_cache
 from dataclasses import dataclass
 from collections import defaultdict
 
@@ -14,6 +15,24 @@ MAX_CHAPTERS = 20000
 MAX_CHAPTER_CHARS = 150000
 _HEADING = re.compile(r"^\s*(?:正文\s*)?(第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[章节回](?:\s*.*)?|(?:序章|楔子|序言|后记|尾声|番外|完结感言)(?:\s*.*)?)\s*$")
 _VOLUME = re.compile(r"^\s*第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[卷部篇](?:\s*.*)?\s*$")
+# Special-chapter markers that the `第 N 章` regex never matches. Without them a
+# whole-book TXT silently swallows 「后日谈：情人节（一）」 into the previous chapter.
+_HEADING_HINTS = ("后日谈", "番外", "尾声", "序章", "楔子", "序言", "后记", "完本", "感言", "预告", "请假", "公告")
+# Anchoring against the official TOC: how far ahead to look and how similar a
+# line must be before it is treated as that official chapter's heading.
+_OFFICIAL_MATCH_MIN = 0.8
+_OFFICIAL_MATCH_WINDOW = 12
+# Release-note suffixes the official TOC keeps but most TXT dumps drop:
+# 「第2章 重回冬日（求月票）」 vs 「第2章 重回冬日」 normalise to the same key.
+_PROMO_PAREN = re.compile(
+    r"[（(][^）)]*(?:求月票|求追读|求首订|求订阅|加更|月票|打赏|第\s*\d+\s*更|二合一|三合一|\d+\s*[kK])[^）)]*[）)]"
+)
+
+
+@lru_cache(maxsize=4096)
+def _title_key(text: str) -> str:
+    """Normalised title key: ordinal + name, promo/release suffixes removed."""
+    return _normalize_chapter_title(_PROMO_PAREN.sub("", str(text or "")))
 
 @dataclass(frozen=True)
 class TxtChapter:
@@ -39,32 +58,98 @@ def decode_txt(raw: bytes, encoding: str = "") -> tuple[str, str]:
     raise ValueError("无法可靠解码 TXT，请选择编码或重新保存为 UTF-8")
 
 
-def parse_txt(raw: bytes, encoding: str = "") -> tuple[list[TxtChapter], str]:
+def parse_txt(raw: bytes, encoding: str = "", official_titles: list[str] | None = None) -> tuple[list[TxtChapter], str]:
+    """Split a whole-book TXT into chapters.
+
+    When ``official_titles`` is given, heading detection is anchored on the
+    official TOC: a line counts as a heading when it fuzzy-matches the next
+    official titles, or carries a known special-chapter marker (后日谈/番外/…).
+    The heading text is then replaced by the official title, so downstream
+    matching is exact even when the TXT dropped suffixes like（求月票）.
+    Without ``official_titles`` the legacy pure-regex behaviour is kept.
+    """
     text, codec = decode_txt(raw, encoding)
     if "LEGADOHUB_TRACE_BEGIN" in text or "LEGADOHUB_TRACE_END" in text:
         raise ValueError("TXT 包含内部元数据标记，请提供原始小说文本")
+    lines = text.splitlines()
+    bounds = _locate_headings(lines, official_titles)
     chapters: list[TxtChapter] = []
-    title, volume, lines = "", "", []
-    def flush():
-        body = "\n".join(lines).strip()
-        if title and body:
-            if len(body) > MAX_CHAPTER_CHARS:
-                raise ValueError("单章超过 15 万字符，请检查章节分隔")
-            chapters.append(TxtChapter(title, body, volume, len(chapters)))
-            if len(chapters) > MAX_CHAPTERS:
-                raise ValueError("章节超过 20000 章")
-    for line in text.splitlines():
-        heading = line.strip().lstrip("\ufeff")
-        if len(heading) <= 120 and _VOLUME.fullmatch(heading):
-            flush(); title, lines, volume = "", [], heading
-        elif len(heading) <= 120 and _HEADING.fullmatch(heading):
-            flush(); title, lines = heading, []
-        elif title:
-            lines.append(line)
-    flush()
+    volume = ""
+    for i, (pos, title, vol) in enumerate(bounds):
+        if vol:
+            volume = vol
+            continue
+        end = len(lines)
+        for next_pos, next_title, _ in bounds[i + 1:]:
+            if next_title:
+                end = next_pos
+                break
+        body = "\n".join(lines[pos + 1:end]).strip()
+        if not title or not body:
+            continue
+        if len(body) > MAX_CHAPTER_CHARS:
+            raise ValueError("单章超过 15 万字符，请检查章节分隔")
+        chapters.append(TxtChapter(title, body, volume, len(chapters)))
+        if len(chapters) > MAX_CHAPTERS:
+            raise ValueError("章节超过 20000 章")
     if not chapters:
         raise ValueError("未识别到带正文的章节，请使用“第 N 章 标题”格式的整本 TXT")
     return chapters, codec
+
+
+def _locate_headings(lines: list[str], official_titles: list[str] | None) -> list[tuple[int, str, str]]:
+    """Return ``(line_index, title, volume)``; volume rows carry an empty title."""
+    offic = [str(t).strip() for t in (official_titles or []) if str(t or "").strip()]
+    use_official = bool(offic)
+    bounds: list[tuple[int, str, str]] = []
+    pointer = 0
+    for index, raw_line in enumerate(lines):
+        line = raw_line.strip().lstrip("\ufeff")
+        if not line or len(line) > 120:
+            continue
+        if _VOLUME.fullmatch(line):
+            bounds.append((index, "", line))
+            continue
+        is_standard = bool(_HEADING.fullmatch(line))
+        # A hint word must own a short, heading-shaped line; prose that merely
+        # mentions 「后日谈」 in passing ends with a sentence mark and is ignored.
+        has_hint = (
+            len(line) <= 40
+            and any(hint in line for hint in _HEADING_HINTS)
+            and not line.endswith(("。", "！", "？", "…", "”", "」"))
+        )
+        if not (is_standard or has_hint):
+            continue
+        if not use_official:
+            bounds.append((index, line, ""))
+            continue
+        hit = _match_official_title(line, offic, pointer)
+        if hit is not None:
+            bounds.append((index, offic[hit], ""))
+            pointer = hit + 1
+        else:
+            # Keep the raw heading: it may be a reordered chapter, an official
+            # chapter whose TXT title drifted past the fuzzy threshold, or a
+            # notice the TOC never had. Downstream matching decides its fate;
+            # swallowing it here would silently drop chapters on a reordered TXT.
+            bounds.append((index, line, ""))
+    return bounds
+
+
+def _match_official_title(line: str, offic: list[str], pointer: int) -> int | None:
+    key = _title_key(line)
+    if not key:
+        return None
+    end = min(pointer + _OFFICIAL_MATCH_WINDOW, len(offic))
+    for candidate in range(pointer, end):
+        if _title_key(offic[candidate]) == key:
+            return candidate
+    best_index, best_similarity = None, 0.0
+    for candidate in range(pointer, end):
+        similarity = chapter_title_similarity(key, _title_key(offic[candidate]))
+        if similarity > best_similarity:
+            best_similarity, best_index = similarity, candidate
+    return best_index if best_similarity >= _OFFICIAL_MATCH_MIN else None
 
 
 def toc_revision(rows: list[dict]) -> str:
@@ -76,12 +161,12 @@ def match_toc(chapters: list[TxtChapter], official: list[dict]) -> dict[str, lis
     """Index titles first; nearby fuzzy candidates are bounded and still need previews."""
     index: dict[str, list[TxtChapter]] = defaultdict(list)
     for chapter in chapters:
-        index[_normalize_chapter_title(chapter.title)].append(chapter)
+        index[_title_key(chapter.title)].append(chapter)
     matches: dict[str, list[TxtChapter]] = {}
     for position, row in enumerate(official):
-        candidates = index.get(_normalize_chapter_title(row["title"]), [])
+        candidates = index.get(_title_key(row["title"]), [])
         if row.get("volume_name") and len(candidates) > 1:
-            by_volume = [c for c in candidates if _normalize_chapter_title(c.volume) == _normalize_chapter_title(row["volume_name"])]
+            by_volume = [c for c in candidates if _title_key(c.volume) == _title_key(row["volume_name"])]
             candidates = by_volume or candidates
         if not candidates:
             candidates = [c for c in chapters[max(0, position-8):position+9]

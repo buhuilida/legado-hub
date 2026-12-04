@@ -508,7 +508,7 @@ class TxtImportService:
         job, book, rows = await asyncio.to_thread(self.check_job, job_id, load_rows=True)
         self.update(job_id,status='parsing')
         raw = await asyncio.to_thread(self.asset(job_id,'book.txt').read_bytes)
-        chapters, codec = await asyncio.to_thread(parse_txt,raw,job['encoding'])
+        chapters, codec = await asyncio.to_thread(parse_txt,raw,job['encoding'],[r['title'] for r in rows])
         del raw
         self.update(job_id,encoding=codec,status='matching',report_json=json.dumps({'txtChapters':len(chapters),'officialChapters':len(rows)}))
         self._log_process(book, 'txt_import.start', payload={
