@@ -27,16 +27,18 @@ _OFFICIAL_MATCH_WINDOW = 12
 _SHORT_TITLE_MAX = 20
 _SHORT_TITLE_WINDOW = 30
 # Release-note suffixes the official TOC keeps but most TXT dumps drop:
-# 「第2章 重回冬日（求月票）」 vs 「第2章 重回冬日」 normalise to the same key.
-_PROMO_PAREN = re.compile(
-    r"[（(][^）)]*(?:求月票|求追读|求首订|求订阅|加更|月票|打赏|第\s*\d+\s*更|二合一|三合一|\d+\s*[kK])[^）)]*[）)]"
-)
+# 「（求月票）」「（感谢XX的盟主）」「（月底求票）」「（共一万字大章）」…
+# Only volume markers are preserved — 「（上）」「（二）」「（3）」.
+_ORDINAL_PAREN = re.compile(r"[（(]\s*(?:[上中下]|[一二三四五六七八九十]+|\d+)\s*[）)]")
 
 
 @lru_cache(maxsize=4096)
 def _title_key(text: str) -> str:
-    """Normalised title key: ordinal + name, promo/release suffixes removed."""
-    return _normalize_chapter_title(_PROMO_PAREN.sub("", str(text or "")))
+    """Normalised title key with every non-ordinal parenthetical removed."""
+    def replace(match: re.Match[str]) -> str:
+        return match.group(0) if _ORDINAL_PAREN.fullmatch(match.group(0)) else ""
+
+    return _normalize_chapter_title(re.sub(r"[（(][^）)]*[）)]", replace, str(text or "")))
 
 @dataclass(frozen=True)
 class TxtChapter:
