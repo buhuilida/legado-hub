@@ -26,6 +26,7 @@ _OFFICIAL_MATCH_WINDOW = 12
 # they sit within this distance of the current official TOC position.
 _SHORT_TITLE_MAX = 20
 _SHORT_TITLE_WINDOW = 30
+_SENTENCE_ENDINGS = ("。", "！", "？", "…")
 # Release-note suffixes the official TOC keeps but most TXT dumps drop:
 # 「（求月票）」「（感谢XX的盟主）」「（月底求票）」「（共一万字大章）」…
 # Only volume markers are preserved — 「（上）」「（二）」「（3）」.
@@ -144,6 +145,10 @@ def _locate_headings(lines: list[str], official_titles: list[str] | None) -> lis
         if hit is not None:
             bounds.append((index, offic[hit], ""))
             pointer = hit + 1
+        elif use_official and line.endswith(_SENTENCE_ENDINGS):
+            # 「第四节课是自习。」能被 `第 X 节` 正则命中，但它是正文里的句子：
+            # 官方目录没有这一章，行尾又是句末标点。当成标题会把上一章腰斩。
+            continue
         else:
             # Keep the raw heading: it may be a reordered chapter, an official
             # chapter whose TXT title drifted past the fuzzy threshold, or a
