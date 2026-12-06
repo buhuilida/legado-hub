@@ -26,7 +26,13 @@ _OFFICIAL_MATCH_WINDOW = 12
 # they sit within this distance of the current official TOC position.
 _SHORT_TITLE_MAX = 20
 _SHORT_TITLE_WINDOW = 30
-_SENTENCE_ENDINGS = ("。", "！", "？", "…")
+_SENTENCE_ENDINGS = ("。", "！", "？", "…", "”", "」")
+# 番外标题常以「！」或引号收尾（「月票番外8 智斗！」），不能被句末标点规则误杀；
+# 只有真正以番外/后日谈等标记开头的行才豁免。
+_EXTRA_OPENING = re.compile(
+    r"^\s*(?:(?:月票|白银盟?|盟主|打赏)?\s*番外"
+    r"|(?:后日谈|尾声|序章|楔子|序言|后记|完本|感言|预告|请假|公告))"
+)
 # Release-note suffixes the official TOC keeps but most TXT dumps drop:
 # 「（求月票）」「（感谢XX的盟主）」「（月底求票）」「（共一万字大章）」…
 # Only volume markers are preserved — 「（上）」「（二）」「（3）」.
@@ -125,6 +131,7 @@ def _locate_headings(lines: list[str], official_titles: list[str] | None) -> lis
     short_titles = {title: i for i, title in enumerate(offic) if len(title) <= _SHORT_TITLE_MAX}
     bounds: list[tuple[int, str, str]] = []
     pointer = 0
+    used_official: set[int] = set()
     for index, raw_line in enumerate(lines):
         line = raw_line.strip().lstrip("\ufeff")
         if not line or len(line) > 120:
@@ -146,15 +153,23 @@ def _locate_headings(lines: list[str], official_titles: list[str] | None) -> lis
         has_hint = (
             len(line) <= 40
             and any(hint in line for hint in _HEADING_HINTS)
-            and not line.endswith(("。", "！", "？", "…", "”", "」"))
+            and (not line.endswith(_SENTENCE_ENDINGS) or bool(_EXTRA_OPENING.match(line)))
         )
         if not (is_standard or has_hint):
             continue
         if not use_official:
             bounds.append((index, line, ""))
             continue
+        if _EXTRA_OPENING.match(line):
+            # 番外常被整理到全书末尾，与官方位置完全脱节，不能按 pointer 窗口找。
+            hit = _match_official_title_global(line, offic, used_official)
+            if hit is not None:
+                used_official.add(hit)
+                bounds.append((index, offic[hit], ""))
+                continue
         hit = _match_official_title(line, offic, pointer)
         if hit is not None:
+            used_official.add(hit)
             bounds.append((index, offic[hit], ""))
             pointer = hit + 1
         elif use_official and line.endswith(_SENTENCE_ENDINGS):
@@ -168,6 +183,24 @@ def _locate_headings(lines: list[str], official_titles: list[str] | None) -> lis
             # swallowing it here would silently drop chapters on a reordered TXT.
             bounds.append((index, line, ""))
     return bounds
+
+
+def _match_official_title_global(line: str, offic: list[str], used: set[int]) -> int | None:
+    """番外标题的全量匹配：不受 pointer 窗口和顺序约束，只排除已用过的。"""
+    key = _title_key(line)
+    if not key:
+        return None
+    for candidate, title in enumerate(offic):
+        if candidate not in used and _title_key(title) == key:
+            return candidate
+    best_index, best_similarity = None, 0.0
+    for candidate, title in enumerate(offic):
+        if candidate in used:
+            continue
+        similarity = chapter_title_similarity(key, _title_key(title))
+        if similarity > best_similarity:
+            best_similarity, best_index = similarity, candidate
+    return best_index if best_similarity >= _OFFICIAL_MATCH_MIN else None
 
 
 def _match_official_title(line: str, offic: list[str], pointer: int) -> int | None:
