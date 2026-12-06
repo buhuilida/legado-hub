@@ -27,6 +27,12 @@ _OFFICIAL_MATCH_WINDOW = 12
 _SHORT_TITLE_MAX = 20
 _SHORT_TITLE_WINDOW = 30
 _SENTENCE_ENDINGS = ("。", "！", "？", "…", "”", "」")
+# 「第四节课是自习。」把「第 X 节」当成了量词，是正文；而「第10章 你是谁？」
+# 是货真价实的标题。只有「节/回」后面紧跟量词时才判为正文（章不作量词）。
+_LIANGCI_AFTER = re.compile(
+    r"^\s*(?:正文\s*)?第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[节回]\s*"
+    r"(?:课|次|天|年|月|日|页|条|个|位|名|句|段|周|题|遍|招|拳|脚|步|章)"
+)
 # 番外标题常以「！」或引号收尾（「月票番外8 智斗！」），不能被句末标点规则误杀；
 # 只有真正以番外/后日谈等标记开头的行才豁免。
 _EXTRA_OPENING = re.compile(
@@ -173,9 +179,11 @@ def _locate_headings(lines: list[str], official_titles: list[str] | None) -> lis
             bounds.append((index, offic[hit], ""))
             pointer = hit + 1
         elif use_official and line.endswith(_SENTENCE_ENDINGS):
-            # 「第四节课是自习。」能被 `第 X 节` 正则命中，但它是正文里的句子：
-            # 官方目录没有这一章，行尾又是句末标点。当成标题会把上一章腰斩。
-            continue
+            # 带量词的「第 X 节课/回眸…」是正文句子，当标题会把上一章腰斩。
+            # 但「第10章 你是谁？」这类标准章节标题必须以标点收尾，不能误杀。
+            if _LIANGCI_AFTER.match(line) or not is_standard:
+                continue
+            bounds.append((index, line, ""))
         else:
             # Keep the raw heading: it may be a reordered chapter, an official
             # chapter whose TXT title drifted past the fuzzy threshold, or a
