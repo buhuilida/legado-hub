@@ -33,13 +33,19 @@ _SENTENCE_ENDINGS = ("。", "！", "？", "…")
 _ORDINAL_PAREN = re.compile(r"[（(]\s*(?:[上中下]|[一二三四五六七八九十]+|\d+)\s*[）)]")
 
 
+# 盗版/整理版 TXT 常把番外写成「月票番外3 男人」「番外1 xxx」，而起点目录里
+# 番外章只用纯标题（「男人」）。匹配前剥掉这层序号前缀。
+_EXTRA_PREFIX = re.compile(r"^\s*(?:月票|白银|盟主|打赏)?\s*番外\s*\d*\s*[:：、.．\-—_]?\s*")
+
+
 @lru_cache(maxsize=4096)
 def _title_key(text: str) -> str:
     """Normalised title key with every non-ordinal parenthetical removed."""
     def replace(match: re.Match[str]) -> str:
         return match.group(0) if _ORDINAL_PAREN.fullmatch(match.group(0)) else ""
 
-    return _normalize_chapter_title(re.sub(r"[（(][^）)]*[）)]", replace, str(text or "")))
+    stripped = re.sub(r"[（(][^）)]*[）)]", replace, str(text or ""))
+    return _normalize_chapter_title(_EXTRA_PREFIX.sub("", stripped))
 
 @dataclass(frozen=True)
 class TxtChapter:
