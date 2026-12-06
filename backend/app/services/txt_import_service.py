@@ -17,7 +17,7 @@ from pathlib import Path
 
 from app import config
 from app.core.app_config import AppConfig
-from app.services.aggregate_alignment import chapter_title_similarity
+from app.services.aggregate_alignment import _sequence_similarity, chapter_title_similarity
 from app.services.aggregate_settings import WORD_COUNT_TOLERANCE_LOWER, WORD_COUNT_TOLERANCE_UPPER
 from app.services.aggregate_reviews import align_hot_paragraph_reviews, normalize_hot_paragraph_reviews, summarize_reviews
 from app.services.audit import AuditService
@@ -69,6 +69,27 @@ class TxtImportService:
             )
         except Exception:
             logger.debug('Failed to append TXT import process log', exc_info=True)
+
+    def _match_extra_by_content(self, official, chapters, used_ordinals):
+        """番外标题在 TXT 里可能只写「番外」「番外一」，没有具体名字。
+
+        这时退回到正文开头比对：拿官方预览（VIP 也只给一两百字试读）去和
+        尚未使用的 TXT 章节开头做相似度，取最高分且达到阈值的那一章。
+        """
+        target = str(official or "")[:150]
+        if not target:
+            return None
+        best, best_score = None, 0.0
+        for chapter in chapters:
+            if chapter.ordinal in used_ordinals:
+                continue
+            head = str(chapter.content or "")[:150]
+            if not head:
+                continue
+            score = _sequence_similarity(target, head)
+            if score > best_score:
+                best_score, best = score, chapter
+        return (best, best_score) if best is not None and best_score >= 0.75 else None
 
     def _log_skip(self, book, row, *, code, text, match_count, best=None):
         """跳过章节的详细归因：日志写全，DB 的 detail_json 保持精简。"""
@@ -540,6 +561,15 @@ class TxtImportService:
                 continue
             official, snapshot_hash = self.snapshot(row,book['primary_source_id'])
             candidates = matches[row['chapter_id']]
+            if not candidates and not _REGULAR_HEADING.match(str(row['title'] or '')):
+                # 番外章：TXT 可能只写「番外」没有名字，改用正文开头匹配。
+                fallback = self._match_extra_by_content(official, chapters, {item[1] for item in ordered})
+                if fallback is not None:
+                    candidates = [fallback[0]]
+                    self._log_process(book, 'txt_import.extra_matched_by_content',
+                                      chapter_index=row['chapter_index'],
+                                      payload={'step': '番外按正文开头匹配', 'chapterTitle': str(row['title'])[:60],
+                                               'txtTitle': str(fallback[0].title)[:60], 'score': round(fallback[1], 3)})
             if not candidates:
                 self.record_chapter(job_id,row,'skipped','TXT 里没有匹配到这一章（标题差异过大）')
                 self._log_skip(book,row,code='no_txt_candidate',
