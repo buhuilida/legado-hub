@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -26,6 +27,9 @@ from app.services.shared_book_storage import SharedBookStorage
 from app.services.txt_book_parser import MAX_FILE_BYTES, parse_txt, match_toc, toc_revision
 
 logger = logging.getLogger(__name__)
+# 只有「第 N 章/节/回」这类标题才算正文章节；番外、公告、尾声不参与顺序递增检查，
+# 因为整理版 TXT 常把它们统一挪到全书末尾。
+_REGULAR_HEADING = re.compile(r'^\s*(?:正文\s*)?第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[章节回]')
 ACTIVE = ('receiving', 'queued', 'parsing', 'matching', 'publishing', 'waiting', 'rolling_back')
 TERMINAL = ('completed', 'partial', 'failed', 'cancelled', 'rolled_back')
 
@@ -532,7 +536,7 @@ class TxtImportService:
                 done = conn.execute("SELECT status,detail_json FROM txt_import_chapters WHERE job_id=? AND chapter_id=?",(job_id,row['chapter_id'])).fetchone()
             if done and done[0] == 'applied':
                 applied_count += 1
-                ordered.append((row['chapter_index'], json.loads(done[1])['txtOrdinal']))
+                ordered.append((row['chapter_index'], json.loads(done[1])['txtOrdinal'], bool(_REGULAR_HEADING.match(str(row['title'] or '')))))
                 continue
             official, snapshot_hash = self.snapshot(row,book['primary_source_id'])
             candidates = matches[row['chapter_id']]
@@ -567,9 +571,10 @@ class TxtImportService:
             alignment['txtOrdinal'] = candidate.ordinal
             self.record_chapter(job_id,row,'matched',detail=alignment)
             proposals.append((row,candidate,alignment,snapshot_hash,official))
-            ordered.append((row['chapter_index'],candidate.ordinal))
+            ordered.append((row['chapter_index'],candidate.ordinal,bool(_REGULAR_HEADING.match(str(row['title'] or '')))))
         # Reject crossing/reused chapters; never publish a reordered whole book.
-        if len({o[1] for o in ordered}) != len(ordered) or any(a[1]>=b[1] for a,b in zip(ordered,ordered[1:])):
+        regular_order = [o for o in ordered if o[2]]
+        if len({o[1] for o in ordered}) != len(ordered) or any(a[1]>=b[1] for a,b in zip(regular_order,regular_order[1:])):
             raise TxtImportError('TXT 章节顺序冲突或同一章节被重复匹配')
         if not proposals and not applied_count:
             self.finish(job_id,len(chapters),len(rows))
